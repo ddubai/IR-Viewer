@@ -1,0 +1,169 @@
+"""Phase 5 acceptance checks: difference map, line profile draw+overlay, and the
+real-time PSNR/SSIM status bar wired into MainWindow.
+
+Mouse-drag line drawing is tested the same way as Phase 3's rubber-band capture:
+by invoking SyncGraphicsView's own mouse handlers with synthetic QMouseEvents,
+since QTest.mouseMove doesn't carry button state between calls (see
+test_phase3_interactions.py's module docstring for the full explanation).
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PyQt6.QtCore import QPointF, QSettings, Qt
+from PyQt6.QtGui import QMouseEvent
+
+from src.analysis.line_profile import sample_line
+from src.analysis.metrics import compute_psnr, compute_ssim
+from src.core.capture import crop_roi
+from src.ui.line_profile_dock import LineProfilePlot
+from src.ui.main_window import CANVAS_SIZE, MainWindow
+
+
+def make_settings(tmp_path: Path) -> QSettings:
+    return QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+
+
+def _load_dn(window: MainWindow, samples_dir: Path, name: str = "sem_0001.tif") -> None:
+    window.panels["DN"].load_image(samples_dir / "LQ" / name, CANVAS_SIZE)
+
+
+def test_difference_map_toggle_shows_and_restores(qtbot, tmp_path, samples_dir):
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+    window.load_folder_set(samples_dir)
+    _load_dn(window, samples_dir)
+
+    dn_panel = window.panels["DN"]
+    dn_own_key_before = dn_panel._own_pixmap.cacheKey()
+
+    window.toggle_difference_map()
+    assert dn_panel.diff_map_active is True
+    # the displayed pixmap changed to the diff visualization, not DN's own image
+    assert dn_panel.pixmap_item.pixmap().cacheKey() != dn_own_key_before
+
+    window.toggle_difference_map()
+    assert dn_panel.diff_map_active is False
+    assert dn_panel.pixmap_item.pixmap().cacheKey() == dn_own_key_before
+
+
+def test_difference_map_noop_without_both_images(qtbot, tmp_path, samples_dir):
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+    window.load_folder_set(samples_dir)  # DN never loaded
+
+    window.toggle_difference_map()
+    assert window.panels["DN"].diff_map_active is False  # nothing to diff against
+
+
+def test_line_draw_produces_overlaid_profiles_matching_pure_sampling(qtbot, tmp_path, samples_dir):
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+    window.resize(900, 600)
+    window.show()
+    qtbot.waitExposed(window)
+    window.load_folder_set(samples_dir)
+    _load_dn(window, samples_dir)
+    qtbot.wait(20)
+
+    hq_view = window.panels["HQ"].view
+    window.begin_line_draw()
+    assert hq_view._line_draw_mode is True
+
+    start_scene, end_scene = QPointF(200, 300), QPointF(1800, 900)
+    start_vp = hq_view.mapFromScene(start_scene)
+    end_vp = hq_view.mapFromScene(end_scene)
+
+    press = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress, start_vp.toPointF(),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    )
+    hq_view.mousePressEvent(press)
+    move = QMouseEvent(
+        QMouseEvent.Type.MouseMove, end_vp.toPointF(),
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    )
+    hq_view.mouseMoveEvent(move)
+    release = QMouseEvent(
+        QMouseEvent.Type.MouseButtonRelease, end_vp.toPointF(),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+    )
+    hq_view.mouseReleaseEvent(release)
+
+    assert hq_view._line_draw_mode is False  # single-shot, auto-disarmed
+    assert set(window.line_profile_dock.plot.series.keys()) == {"HQ", "LQ", "DN"}
+
+    # actual endpoints delivered to the handler are whatever mapFromScene/mapToScene
+    # round-trip to at test viewport size; re-derive the exact scene points used
+    actual_start = hq_view.mapToScene(start_vp)
+    actual_end = hq_view.mapToScene(end_vp)
+    expected_hq = sample_line(
+        window.panels["HQ"].image_array, actual_start.x(), actual_start.y(), actual_end.x(), actual_end.y()
+    )
+    np.testing.assert_allclose(window.line_profile_dock.plot.series["HQ"], expected_hq)
+
+    expected_length = ((actual_end.x() - actual_start.x()) ** 2 + (actual_end.y() - actual_start.y()) ** 2) ** 0.5
+    assert window.line_profile_dock.plot.length_px == pytest.approx(expected_length)
+
+
+def test_line_profile_plot_paints_without_crashing_with_and_without_length(qtbot):
+    plot = LineProfilePlot()
+    plot.resize(300, 150)
+    plot.set_series({"HQ": np.array([1.0, 2.0, 3.0, 2.5])}, length_px=123.4)
+    plot.repaint()  # must not raise
+    plot.set_series({"HQ": np.array([1.0, 2.0, 3.0, 2.5])})  # length_px omitted -> None
+    plot.repaint()
+    plot.clear()
+    plot.repaint()
+    assert plot.length_px is None
+
+
+def test_status_bar_metrics_match_manual_computation_over_visible_roi(qtbot, tmp_path, samples_dir):
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+    window.resize(900, 600)
+    window.show()
+    qtbot.waitExposed(window)
+    window.load_folder_set(samples_dir)
+    _load_dn(window, samples_dir)
+    window._update_metrics()  # load_image() itself doesn't push a metrics refresh;
+    qtbot.wait(20)            # only MainWindow-orchestrated loads (file select/zoom) do
+
+    hq_panel, dn_panel = window.panels["HQ"], window.panels["DN"]
+    rect = hq_panel.view.visible_scene_rect()
+    x, y = int(rect.x()), int(rect.y())
+    w, h = max(1, round(rect.width())), max(1, round(rect.height()))
+    expected_psnr = compute_psnr(crop_roi(hq_panel.image_array, x, y, w, h), crop_roi(dn_panel.image_array, x, y, w, h))
+    expected_ssim = compute_ssim(crop_roi(hq_panel.image_array, x, y, w, h), crop_roi(dn_panel.image_array, x, y, w, h))
+
+    text = window.metrics_label.text()
+    assert f"{expected_psnr:.2f}" in text
+    assert f"{expected_ssim:.3f}" in text
+
+
+def test_status_bar_metrics_update_live_on_zoom(qtbot, tmp_path, samples_dir):
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+    window.resize(900, 600)
+    window.show()
+    qtbot.waitExposed(window)
+    window.load_folder_set(samples_dir)
+    _load_dn(window, samples_dir)
+    qtbot.wait(20)
+
+    before = window.metrics_label.text()
+    hq_view = window.panels["HQ"].view
+    hq_view.scale(2.0, 2.0)
+    hq_view._broadcast()
+    qtbot.wait(20)
+    after = window.metrics_label.text()
+
+    assert before != after  # different visible ROI -> recomputed metrics
+
+
+def test_status_bar_shows_placeholder_when_dn_not_loaded(qtbot, tmp_path, samples_dir):
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+    window.load_folder_set(samples_dir)  # DN never loaded
+    assert "—" in window.metrics_label.text()

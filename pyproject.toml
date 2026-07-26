@@ -1,0 +1,25 @@
+[project]
+name = "ir-viewer"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.11"
+dependencies = [
+    "loguru>=0.7.3",
+    "lpips>=0.1.4",
+    "numpy>=2.4.6",
+    "opencv-python-headless>=5.0.0.93",
+    "pyqt6>=6.11.0",
+    "scikit-image>=0.26.0",
+    "tifffile>=2026.3.3",
+    "torch>=2.13.0",
+    "torchvision>=0.28.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-qt>=4.5.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
