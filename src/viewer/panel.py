@@ -136,9 +136,11 @@ class ViewerPanel(QWidget):
     # ---------- ROI drag-capture (spec: 'C') ----------
 
     def begin_roi_capture(self) -> None:
-        self.view.set_capture_mode(True)
+        self.view.set_capture_mode(True, purpose="capture")
 
-    def _on_roi_captured(self, rect: QRectF) -> None:
+    def _on_roi_captured(self, rect: QRectF, purpose: str) -> None:
+        if purpose != "capture":
+            return  # not ours (e.g. Restoration-mode "ROI 추론" armed this same drag)
         if self.image_array is None:
             return
         x, y = int(rect.x()), int(rect.y())

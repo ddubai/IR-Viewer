@@ -8,14 +8,25 @@ from datetime import datetime
 from pathlib import Path
 
 from loguru import logger
-from PyQt6.QtCore import QPointF, Qt, QSettings
+from PyQt6.QtCore import QPointF, QRectF, Qt, QSettings
 from PyQt6.QtGui import QAction, QActionGroup, QKeyEvent, QKeySequence
-from PyQt6.QtWidgets import QComboBox, QFileDialog, QLabel, QMainWindow, QMenu, QSplitter, QToolButton
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QSplitter,
+    QToolButton,
+    QWidget,
+)
 
 from src.analysis.line_profile import sample_line
 from src.analysis.metrics import compute_psnr, compute_snr, compute_ssim
 from src.core.capture import crop_roi, merge_side_by_side, save_tif
 from src.core.settings import default_settings, restore_window_state, save_window_state
+from src.inference.worker import InferenceWorker
 from src.matching.algorithms import ALGORITHMS, TemplateMatching, apply_shift
 from src.matching.worker import MatchingWorker
 from src.ui.file_list_dock import FileListDock
@@ -36,6 +47,24 @@ CORRECTION_TARGET = "LQ"
 CORRECTION_STEP = 0.1  # pixels per arrow-key nudge
 LINE_PROFILE_SAMPLES = 200
 
+# (name, label, tooltip) — words, not numbers, so this toggle group is visually
+# distinct from the split 1/2/3 group. Everything generically useful (folder
+# loading, split/fit, capture/merge-save, curtain/diffmap/line-profile) stays
+# visible in every mode; only a small mode-specific toolbar segment swaps.
+MODES = [
+    ("matching", "Matching", "정합(등록) 워크플로우 — HQ/LQ를 정렬"),
+    ("viewer", "Viewer", "HQ/LQ/DN 비교 워크플로우"),
+    ("restoration", "Restoration", "학습된 모델로 LQ를 복원/추론"),
+]
+DEFAULT_MODE = "matching"
+INFERENCE_TARGET_ROLE = "DN"
+INFERENCE_SOURCE_ROLE = "LQ"
+ROI_INFERENCE_PANEL = "LQ"
+# Keeps the toolbar's height stable when swapping mode segments (a QComboBox is
+# taller than a text-only tool button; without this, switching to a shorter/empty
+# segment shrinks the toolbar, resizing the central widget and churning scroll state).
+TOOLBAR_SEGMENT_HEIGHT = 26
+
 
 class MainWindow(QMainWindow):
     def __init__(self, settings: QSettings | None = None) -> None:
@@ -51,12 +80,17 @@ class MainWindow(QMainWindow):
         self.correction_offset = (0.0, 0.0)
         self._correction_base = None
 
+        self.mode = DEFAULT_MODE
+        self.inference_model_path: Path | None = None
+        self.inference_worker = None
+
         self.sync_group = SyncGroup()
         self.panels: dict[str, ViewerPanel] = {
             role: ViewerPanel(role, self.sync_group, capture_dir=self.capture_dir) for role in ROLES
         }
         for panel in self.panels.values():
             panel.captureSaved.connect(self._on_capture_saved)
+        self.panels[ROI_INFERENCE_PANEL].view.roiCaptured.connect(self._on_inference_roi_captured)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
         for role in ROLES:
@@ -126,6 +160,21 @@ class MainWindow(QMainWindow):
         toolbar.setMovable(False)
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
 
+        # ---- mode selector (first, most prominent) ----
+        self.mode_actions: dict[str, QAction] = {}
+        self.mode_action_group = QActionGroup(self)
+        self.mode_action_group.setExclusive(True)
+        for name, label, tooltip in MODES:
+            action = QAction(label, self, checkable=True)
+            action.setToolTip(tooltip)
+            action.triggered.connect(functools.partial(self.set_mode, name))
+            self.mode_action_group.addAction(action)
+            toolbar.addAction(action)
+            self.mode_actions[name] = action
+        self.mode_actions[self.mode].setChecked(True)
+        toolbar.addSeparator()
+
+        # ---- always-visible: loading, split/fit, capture/merge, compare tools ----
         self.open_folder_button = QToolButton(self)
         self.open_folder_button.setObjectName("OpenFolderButton")
         self.open_folder_button.setText("폴더 열기 ▾")
@@ -145,18 +194,6 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.action_fit)
         toolbar.addSeparator()
 
-        self.algo_combo = QComboBox(self)
-        self.algo_combo.addItems(list(ALGORITHMS))
-        self.algo_combo.setCurrentText(self.selected_algorithm)
-        self.algo_combo.setToolTip("정합 알고리즘 선택")
-        self.algo_combo.currentTextChanged.connect(lambda name: setattr(self, "selected_algorithm", name))
-        toolbar.addWidget(self.algo_combo)
-        run_action = QAction("정합 실행", self)
-        run_action.setToolTip("선택한 알고리즘으로 HQ/LQ 전체 쌍을 정합합니다")
-        run_action.triggered.connect(self.run_matching)
-        toolbar.addAction(run_action)
-        toolbar.addSeparator()
-
         toolbar.addAction(self.action_capture)
         toolbar.addAction(self.action_merge_save)
         toolbar.addSeparator()
@@ -164,12 +201,66 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.action_diffmap)
         toolbar.addAction(self.action_line)
         toolbar.addSeparator()
+
+        # ---- mode-specific segment (only one visible at a time) ----
+        self.mode_segment_actions: dict[str, list[QAction]] = {name: [] for name, _, _ in MODES}
+
+        matching_widget = QWidget(toolbar)
+        matching_layout = QHBoxLayout(matching_widget)
+        matching_layout.setContentsMargins(0, 0, 0, 0)
+        matching_layout.setSpacing(4)
+        self.algo_combo = QComboBox(matching_widget)
+        self.algo_combo.addItems(list(ALGORITHMS))
+        self.algo_combo.setCurrentText(self.selected_algorithm)
+        self.algo_combo.setToolTip("정합 알고리즘 선택")
+        self.algo_combo.setMinimumHeight(TOOLBAR_SEGMENT_HEIGHT)
+        self.algo_combo.currentTextChanged.connect(lambda name: setattr(self, "selected_algorithm", name))
+        matching_layout.addWidget(self.algo_combo)
+        matching_widget.setMinimumHeight(TOOLBAR_SEGMENT_HEIGHT)
+        self.mode_segment_actions["matching"].append(toolbar.addWidget(matching_widget))
+        run_action = QAction("정합 실행", self)
+        run_action.setToolTip("선택한 알고리즘으로 HQ/LQ 전체 쌍을 정합합니다")
+        run_action.triggered.connect(self.run_matching)
+        toolbar.addAction(run_action)
+        self.mode_segment_actions["matching"].append(run_action)
         toolbar.addAction(self.action_correction)
-        toolbar.addSeparator()
+        self.mode_segment_actions["matching"].append(self.action_correction)
+
+        self.action_open_model = QAction("모델 열기 (.pt/.onnx)", self)
+        self.action_open_model.setToolTip("학습된 TorchScript(.pt) 또는 ONNX(.onnx) 가중치를 불러옵니다")
+        self.action_open_model.triggered.connect(self.open_model_file)
+        toolbar.addAction(self.action_open_model)
+        self.mode_segment_actions["restoration"].append(self.action_open_model)
+        self.action_infer_full = QAction("전체 이미지 추론", self)
+        self.action_infer_full.setToolTip("불러온 LQ 전체 이미지에 모델을 실행해 DN에 표시합니다")
+        self.action_infer_full.triggered.connect(lambda: self.run_inference(roi=None))
+        toolbar.addAction(self.action_infer_full)
+        self.mode_segment_actions["restoration"].append(self.action_infer_full)
+        self.action_roi_infer = QAction("ROI 추론", self, checkable=True)
+        self.action_roi_infer.setToolTip("드래그한 영역에만 모델을 실행합니다")
+        self.action_roi_infer.triggered.connect(self.begin_roi_inference)
+        toolbar.addAction(self.action_roi_infer)
+        self.mode_segment_actions["restoration"].append(self.action_roi_infer)
+
+        self._apply_mode_visibility()
 
         flicker_hint = QLabel("  Tab 홀드: A/B Flicker (DN ↔ HQ)  ", self)
         flicker_hint.setStyleSheet("color: palette(mid);")
         toolbar.addWidget(flicker_hint)
+
+    def set_mode(self, name: str) -> None:
+        if name not in self.mode_segment_actions:
+            return
+        self.mode = name
+        self.mode_actions[name].setChecked(True)
+        self._apply_mode_visibility()
+        logger.info("Switched to {} mode", name)
+
+    def _apply_mode_visibility(self) -> None:
+        for mode_name, actions in self.mode_segment_actions.items():
+            visible = mode_name == self.mode
+            for action in actions:
+                action.setVisible(visible)
 
     def _add_shortcut(self, key, slot, text: str = "", tooltip: str = "", checkable: bool = False) -> QAction:
         # ApplicationShortcut (rather than the default WindowShortcut) so these fire
@@ -519,6 +610,64 @@ class MainWindow(QMainWindow):
         self.correction_offset = (ox + dx, oy + dy)
         shifted = apply_shift(self._correction_base, *self.correction_offset)
         panel.refresh_from_array(shifted)
+
+    # ---------- image restoration (Restoration mode: load a model, infer LQ->DN) ----------
+
+    def open_model_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "모델 파일 선택", "", "Model files (*.pt *.onnx)"
+        )
+        if not path:
+            return
+        self.inference_model_path = Path(path)
+        logger.info("Selected inference model: {}", self.inference_model_path)
+
+    def run_inference(self, roi: tuple[int, int, int, int] | None = None) -> None:
+        if self.inference_model_path is None:
+            logger.warning("Restoration: 모델을 먼저 열어주세요 (모델 열기 (.pt/.onnx))")
+            return
+        source_panel = self.panels.get(INFERENCE_SOURCE_ROLE)
+        if source_panel is None or source_panel.image_array is None:
+            logger.warning("Restoration: {} 이미지가 로드되지 않았습니다", INFERENCE_SOURCE_ROLE)
+            return
+        if self.inference_worker is not None and self.inference_worker.isRunning():
+            logger.warning("An inference run is already in progress")
+            return
+
+        # .copy(): the worker runs on a background thread and must not read an
+        # array the GUI thread could mutate concurrently (e.g. via manual correction).
+        input_array = source_panel.image_array.copy()
+        self.inference_worker = InferenceWorker(self.inference_model_path, input_array, roi)
+        self.inference_worker.resultReady.connect(self._on_inference_result)
+        self.inference_worker.errorOccurred.connect(self._on_inference_error)
+        logger.info("Starting inference: model={}, roi={}", self.inference_model_path, roi)
+        self.inference_worker.start()
+
+    def _on_inference_result(self, result) -> None:
+        self.panels[INFERENCE_TARGET_ROLE].refresh_from_array(result)
+        self._update_metrics(log=True)
+        logger.info("Inference result applied to {} panel", INFERENCE_TARGET_ROLE)
+
+    def _on_inference_error(self, message: str) -> None:
+        logger.error("Inference failed: {}", message)
+
+    def begin_roi_inference(self) -> None:
+        panel = self.panels.get(ROI_INFERENCE_PANEL)
+        if panel is None or not panel.isVisible():
+            logger.warning(
+                "Restoration: {} 패널이 보이지 않습니다 — 분할 모드를 바꿔 표시해주세요", ROI_INFERENCE_PANEL
+            )
+            self.action_roi_infer.setChecked(False)
+            return
+        panel.view.set_capture_mode(self.action_roi_infer.isChecked(), purpose="inference")
+
+    def _on_inference_roi_captured(self, rect: QRectF, purpose: str) -> None:
+        if purpose != "inference":
+            return  # not ours (e.g. plain ROI capture armed this same drag)
+        self.action_roi_infer.setChecked(False)  # single-shot, like ROI capture
+        x, y = int(rect.x()), int(rect.y())
+        w, h = max(1, round(rect.width())), max(1, round(rect.height()))
+        self.run_inference(roi=(x, y, w, h))
 
     # ---------- lifecycle ----------
 

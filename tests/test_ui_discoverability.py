@@ -103,14 +103,17 @@ def test_folder_open_actions_are_consolidated_into_one_dropdown(qtbot, tmp_path)
         assert action not in toolbar_actions
 
 
-def test_open_pair_folder_is_first_action_in_toolbar(qtbot, tmp_path):
-    """The folder-open button (offering the common 'pair' case first inside its
-    dropdown) should be the most prominent (first) toolbar entry."""
+def test_open_pair_folder_is_first_action_after_mode_selector(qtbot, tmp_path):
+    """The mode selector is the single most prominent toolbar entry (see
+    test_mode_switcher.py); right after it, the folder-open button (offering the
+    common 'pair' case first inside its dropdown) should be next."""
     window = MainWindow(settings=make_settings(tmp_path))
     qtbot.addWidget(window)
     toolbar = window.findChild(QToolBar, "MainToolBar")
-    first_action = next(a for a in toolbar.actions() if not a.isSeparator())
-    assert first_action.defaultWidget() is window.open_folder_button
+    non_separators = [a for a in toolbar.actions() if not a.isSeparator()]
+    mode_action_count = len(window.mode_actions)
+    first_non_mode_action = non_separators[mode_action_count]
+    assert first_non_mode_action.defaultWidget() is window.open_folder_button
     assert window.open_folder_menu.actions()[0] is window.action_open_pair
 
 

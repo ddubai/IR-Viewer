@@ -66,7 +66,10 @@ class SyncGroup:
 
 
 class SyncGraphicsView(QGraphicsView):
-    roiCaptured = pyqtSignal(QRectF)
+    # purpose travels with the event ("capture" for ROI-save, "inference" for
+    # Restoration-mode ROI inference, ...) so a listener never has to guess whether
+    # a completed drag was meant for it — see set_capture_mode().
+    roiCaptured = pyqtSignal(QRectF, str)
     lineDrawn = pyqtSignal(QPointF, QPointF)
     viewChanged = pyqtSignal()
 
@@ -75,6 +78,7 @@ class SyncGraphicsView(QGraphicsView):
         self.sync_group: SyncGroup | None = None
         self._applying_sync = False
         self._capture_mode = False
+        self._capture_purpose = "capture"
         self._pending_roi: QRectF | None = None
         self._line_draw_mode = False
         self._line_start: QPointF | None = None
@@ -110,9 +114,15 @@ class SyncGraphicsView(QGraphicsView):
             self.sync_group.broadcast_transform(self)
         self.viewChanged.emit()
 
-    def set_capture_mode(self, enabled: bool) -> None:
-        """Arm/disarm drag-to-crop ROI capture (spec: 'C' key)."""
+    def set_capture_mode(self, enabled: bool, purpose: str = "capture") -> None:
+        """Arm/disarm drag-to-crop ROI capture. `purpose` ("capture" for the spec's
+        'C' ROI-save, "inference" for Restoration-mode ROI inference, ...) travels
+        with the resulting roiCaptured signal so a listener knows the drag was meant
+        for it — see the class docstring note on roiCaptured."""
+        if enabled:
+            self.set_line_draw_mode(False)  # the two drag modes are mutually exclusive
         self._capture_mode = enabled
+        self._capture_purpose = purpose
         self._pending_roi = None
         self.setDragMode(
             QGraphicsView.DragMode.RubberBandDrag if enabled else QGraphicsView.DragMode.ScrollHandDrag
@@ -126,9 +136,10 @@ class SyncGraphicsView(QGraphicsView):
             return
         # Qt emits one final call with an empty viewport rect when the drag ends.
         roi, self._pending_roi = self._pending_roi, None
+        purpose = self._capture_purpose
         self.set_capture_mode(False)
         if roi is not None and roi.width() >= 1 and roi.height() >= 1:
-            self.roiCaptured.emit(roi)
+            self.roiCaptured.emit(roi, purpose)
 
     def visible_scene_rect(self) -> QRectF:
         """The portion of the scene currently visible in the viewport (for merge-save)."""
@@ -137,8 +148,12 @@ class SyncGraphicsView(QGraphicsView):
     # ---------- line-profile drawing (spec: draw a line -> 1D profile) ----------
 
     def set_line_draw_mode(self, enabled: bool) -> None:
-        """Arm/disarm mouse-drag line drawing. Mutually exclusive with panning, like
-        ROI capture mode, since the same left-drag gesture would otherwise be ambiguous."""
+        """Arm/disarm mouse-drag line drawing. Mutually exclusive with panning and
+        with ROI-capture mode, since the same left-drag gesture would otherwise be
+        ambiguous (e.g. pressing 'C' while a line-draw was armed used to silently
+        block the rubber band from ever firing, since NoDrag stayed in effect)."""
+        if enabled:
+            self.set_capture_mode(False)
         self._line_draw_mode = enabled
         self._line_start = None
         if self._temp_line_item is not None and self.scene() is not None:

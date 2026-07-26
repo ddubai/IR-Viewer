@@ -6,7 +6,27 @@ import numpy as np
 import pytest
 import tifffile
 
-from src.core.capture import crop_roi, merge_side_by_side, save_tif
+from src.core.capture import crop_roi, merge_side_by_side, roi_bounds, save_tif
+
+
+def test_roi_bounds_matches_crop_roi_shape():
+    shape = (80, 100)
+    x0, y0, x1, y1 = roi_bounds(shape, x=20, y=10, w=30, h=15)
+    assert (x0, y0, x1, y1) == (20, 10, 50, 25)
+    cropped = crop_roi(np.zeros(shape, dtype=np.uint16), x=20, y=10, w=30, h=15)
+    assert cropped.shape == (y1 - y0, x1 - x0)
+
+
+def test_roi_bounds_clamps_like_crop_roi():
+    shape = (50, 50)
+    x0, y0, x1, y1 = roi_bounds(shape, x=40, y=40, w=30, h=30)
+    assert (x0, y0, x1, y1) == (40, 40, 50, 50)
+
+
+def test_roi_bounds_handles_negative_origin():
+    shape = (50, 50)
+    x0, y0, x1, y1 = roi_bounds(shape, x=-10, y=-5, w=20, h=20)
+    assert (x0, y0, x1, y1) == (0, 0, 10, 15)
 
 
 def test_crop_roi_matches_numpy_slice_exactly():
