@@ -100,7 +100,18 @@ class SyncGraphicsView(QGraphicsView):
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         factor = ZOOM_IN_FACTOR if event.angleDelta().y() > 0 else ZOOM_OUT_FACTOR
-        self.scale(factor, factor)
+        # AnchorUnderMouse's scale() adjusts the horizontal/vertical scrollbars as
+        # separate internal steps, each firing valueChanged synchronously — without
+        # this guard, _on_scroll_changed reacts to that *mid-flight* intermediate
+        # state (e.g. horizontal already updated, vertical not yet) and broadcasts a
+        # half-settled position, corrupting the anchor point this zoom was supposed
+        # to preserve. Suppress that echo; the explicit _broadcast() below fires once
+        # scale() has fully returned with a settled, correct position.
+        self._applying_sync = True
+        try:
+            self.scale(factor, factor)
+        finally:
+            self._applying_sync = False
         self._broadcast()
         event.accept()
 

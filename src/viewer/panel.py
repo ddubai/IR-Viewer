@@ -155,7 +155,7 @@ class ViewerPanel(QWidget):
         save_tif(cropped, out_path)
         self.captureSaved.emit(str(out_path))
 
-    # ---------- A/B flicker (spec: hold 'Tab') ----------
+    # ---------- A/B flicker (hold 'T') ----------
 
     def preview_pixmap(self, pixmap: QPixmap) -> None:
         """Temporarily show another panel's pixmap without touching this panel's own image.

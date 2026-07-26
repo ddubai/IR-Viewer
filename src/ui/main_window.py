@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.analysis.line_profile import sample_line
-from src.analysis.metrics import compute_psnr, compute_snr, compute_ssim
+from src.analysis.worker import MetricsWorker
 from src.core.capture import crop_roi, merge_side_by_side, save_tif
 from src.core.settings import default_settings, restore_window_state, save_window_state
 from src.inference.worker import InferenceWorker
@@ -40,6 +40,8 @@ FLICKER_TARGET, FLICKER_SOURCE = "DN", "HQ"
 CURTAIN_TARGET, CURTAIN_SOURCE = "DN", "HQ"
 DIFFMAP_TARGET, DIFFMAP_SOURCE = "DN", "HQ"
 METRICS_REFERENCE, METRICS_TARGET = "HQ", "DN"
+METRICS_PLACEHOLDER = "PSNR: — · SSIM: — · SNR: — · LPIPS: —"
+METRICS_COMPUTING_TEXT = "지표 계산 중…"
 # The aligned output of a matching run has no dedicated 3rd role of its own in this
 # fixed HQ/LQ/DN layout, so it's surfaced through the DN slot once a run completes.
 MATCHING_OUTPUT_ROLE = "DN"
@@ -52,8 +54,8 @@ LINE_PROFILE_SAMPLES = 200
 # loading, split/fit, capture/merge-save, curtain/diffmap/line-profile) stays
 # visible in every mode; only a small mode-specific toolbar segment swaps.
 MODES = [
-    ("matching", "Matching", "정합(등록) 워크플로우 — HQ/LQ를 정렬"),
     ("viewer", "Viewer", "HQ/LQ/DN 비교 워크플로우"),
+    ("matching", "Matching", "정합(등록) 워크플로우 — HQ/LQ를 정렬"),
     ("restoration", "Restoration", "학습된 모델로 LQ를 복원/추론"),
 ]
 DEFAULT_MODE = "matching"
@@ -106,9 +108,13 @@ class MainWindow(QMainWindow):
         for role, panel in self.panels.items():
             panel.view.lineDrawn.connect(functools.partial(self._on_line_drawn, role))
 
-        self.metrics_label = QLabel("PSNR: — · SSIM: — · SNR: —", self)
+        self.metrics_label = QLabel(METRICS_PLACEHOLDER, self)
         self.statusBar().addPermanentWidget(self.metrics_label)
-        self.panels[METRICS_REFERENCE].view.viewChanged.connect(self._update_metrics)
+        self.metrics_worker: MetricsWorker | None = None
+        # Deliberately NOT wired to viewChanged: PSNR/SSIM/LPIPS over a full image
+        # take hundreds of ms (SSIM/LPIPS dominate), so recomputing on every pan/zoom
+        # tick blocked the GUI thread and made zooming feel broken. Metrics are
+        # whole-image (not ROI-based) and only recomputed on file/inference events.
 
         self._build_shortcuts()
         self._build_menu()
@@ -244,7 +250,7 @@ class MainWindow(QMainWindow):
 
         self._apply_mode_visibility()
 
-        flicker_hint = QLabel("  Tab 홀드: A/B Flicker (DN ↔ HQ)  ", self)
+        flicker_hint = QLabel("  T 홀드: A/B Flicker (DN ↔ HQ)  ", self)
         flicker_hint.setStyleSheet("color: palette(mid);")
         toolbar.addWidget(flicker_hint)
 
@@ -444,17 +450,17 @@ class MainWindow(QMainWindow):
         save_tif(merged, out_path)
         logger.info("Saved merged view to {}", out_path)
 
-    # ---------- A/B flicker (spec: hold 'Tab') ----------
+    # ---------- A/B flicker (hold 'T') ----------
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 (Qt override)
-        if event.key() == Qt.Key.Key_Tab and not event.isAutoRepeat():
+        if event.key() == Qt.Key.Key_T and not event.isAutoRepeat():
             self._start_flicker()
             event.accept()
             return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:  # noqa: N802 (Qt override)
-        if event.key() == Qt.Key.Key_Tab and not event.isAutoRepeat():
+        if event.key() == Qt.Key.Key_T and not event.isAutoRepeat():
             self._stop_flicker()
             event.accept()
             return
@@ -521,7 +527,13 @@ class MainWindow(QMainWindow):
         length_px = math.hypot(end.x() - start.x(), end.y() - start.y())
         self.line_profile_dock.set_series(series, length_px=length_px)
 
-    # ---------- real-time ROI metrics (spec: PSNR/SSIM in the status bar) ----------
+    # ---------- image-quality metrics (spec: PSNR/SSIM/LPIPS in the status bar) ----------
+    #
+    # Computed over the *full* loaded image (not the visible/zoomed ROI) and only on
+    # file-select/inference-done events — not on every pan/zoom tick. SSIM and LPIPS
+    # together take on the order of a second on a full-size image; running that
+    # synchronously in viewChanged used to block the GUI thread on every wheel event
+    # and made zooming feel broken, so this always runs in a background MetricsWorker.
 
     def _update_metrics(self, log: bool = False) -> None:
         ref_panel = self.panels.get(METRICS_REFERENCE)
@@ -529,28 +541,34 @@ class MainWindow(QMainWindow):
         if ref_panel is None or target_panel is None:
             return
         if ref_panel.image_array is None or target_panel.image_array is None:
-            self.metrics_label.setText("PSNR: — · SSIM: — · SNR: —")
+            self.metrics_label.setText(METRICS_PLACEHOLDER)
             return
+        if self.metrics_worker is not None and self.metrics_worker.isRunning():
+            return  # a newer file-select/inference event will supersede this one
 
-        rect = ref_panel.view.visible_scene_rect()
-        x, y = int(rect.x()), int(rect.y())
-        w, h = max(1, round(rect.width())), max(1, round(rect.height()))
-        try:
-            ref_roi = crop_roi(ref_panel.image_array, x, y, w, h)
-            target_roi = crop_roi(target_panel.image_array, x, y, w, h)
-            psnr = compute_psnr(ref_roi, target_roi)
-            ssim = compute_ssim(ref_roi, target_roi)
-            snr = compute_snr(ref_roi, target_roi)
-        except (ValueError, ZeroDivisionError):
+        self.metrics_label.setText(METRICS_COMPUTING_TEXT)
+        # .copy(): the worker runs on a background thread and must not read arrays
+        # the GUI thread could mutate concurrently (e.g. manual correction nudges).
+        self.metrics_worker = MetricsWorker(ref_panel.image_array.copy(), target_panel.image_array.copy())
+        self.metrics_worker.resultReady.connect(functools.partial(self._on_metrics_ready, log=log))
+        self.metrics_worker.start()
+
+    def _on_metrics_ready(self, result: dict, log: bool = False) -> None:
+        from PyQt6 import sip
+
+        if sip.isdeleted(self.metrics_label):
+            # Window closed (or torn down in a test) while the background
+            # MetricsWorker was still running; nothing left to update.
             return
-
+        psnr, ssim, snr, lpips = result["psnr"], result["ssim"], result["snr"], result["lpips"]
         psnr_text = "inf" if psnr == float("inf") else f"{psnr:.2f} dB"
         snr_text = "inf" if snr == float("inf") else f"{snr:.2f} dB"
-        self.metrics_label.setText(f"PSNR: {psnr_text} · SSIM: {ssim:.3f} · SNR: {snr_text}")
+        lpips_text = f"{lpips:.3f}" if lpips is not None else "N/A"
+        self.metrics_label.setText(f"PSNR: {psnr_text} · SSIM: {ssim:.3f} · SNR: {snr_text} · LPIPS: {lpips_text}")
         if log:
             logger.info(
-                "Metrics ({} vs {}, ROI {}x{}): PSNR={}, SSIM={:.4f}, SNR={}",
-                METRICS_REFERENCE, METRICS_TARGET, w, h, psnr_text, ssim, snr_text,
+                "Metrics ({} vs {}, full image): PSNR={}, SSIM={:.4f}, SNR={}, LPIPS={}",
+                METRICS_REFERENCE, METRICS_TARGET, psnr_text, ssim, snr_text, lpips_text,
             )
 
     # ---------- matching pipeline ----------
@@ -672,5 +690,11 @@ class MainWindow(QMainWindow):
     # ---------- lifecycle ----------
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        # Give background workers a chance to finish before their target widgets are
+        # torn down; _on_metrics_ready() also guards against this directly (belt and
+        # braces — a worker started just before close() can still race past this).
+        for worker in (self.matching_worker, self.inference_worker, self.metrics_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(3000)
         save_window_state(self, self.settings)
         super().closeEvent(event)

@@ -27,6 +27,16 @@ def test_default_mode_is_matching(qtbot, tmp_path):
     assert window.mode_actions["restoration"].isChecked() is False
 
 
+def test_mode_buttons_are_ordered_viewer_matching_restoration(qtbot, tmp_path):
+    from PyQt6.QtWidgets import QToolBar
+
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+    toolbar = window.findChild(QToolBar, "MainToolBar")
+    mode_actions_in_toolbar_order = [a for a in toolbar.actions() if a in window.mode_actions.values()]
+    assert [a.text() for a in mode_actions_in_toolbar_order] == ["Viewer", "Matching", "Restoration"]
+
+
 def test_mode_actions_are_mutually_exclusive(qtbot, tmp_path):
     window = MainWindow(settings=make_settings(tmp_path))
     qtbot.addWidget(window)

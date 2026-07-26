@@ -133,6 +133,32 @@ def test_ab_flicker_restores_dns_own_image_after_release(qtbot, tmp_path, sample
     assert dn_panel.pixmap_item.pixmap().cacheKey() == dn_own_key
 
 
+def test_ab_flicker_bound_to_t_key_not_tab(qtbot, tmp_path, samples_dir):
+    """Constructs real QKeyEvents and calls keyPressEvent/keyReleaseEvent directly
+    (our own override, not Qt's shortcut/focus dispatch) — consistent with this
+    module's approach of testing our code rather than offscreen event delivery."""
+    from PyQt6.QtGui import QKeyEvent
+
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+    window.load_folder_set(samples_dir)
+    dn_panel, hq_panel = window.panels["DN"], window.panels["HQ"]
+
+    press_t = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
+    window.keyPressEvent(press_t)
+    assert dn_panel.pixmap_item is not None
+    assert dn_panel.pixmap_item.pixmap().cacheKey() == hq_panel._own_pixmap.cacheKey()
+
+    release_t = QKeyEvent(QKeyEvent.Type.KeyRelease, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
+    window.keyReleaseEvent(release_t)
+    assert dn_panel.pixmap_item is None
+
+    # Tab must no longer trigger flicker
+    press_tab = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier)
+    window.keyPressEvent(press_tab)
+    assert dn_panel.pixmap_item is None
+
+
 def test_curtain_toggle_and_position(qtbot, tmp_path, samples_dir):
     window = MainWindow(settings=make_settings(tmp_path))
     qtbot.addWidget(window)

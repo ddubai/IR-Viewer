@@ -16,7 +16,6 @@ from PyQt6.QtGui import QMouseEvent
 
 from src.analysis.line_profile import sample_line
 from src.analysis.metrics import compute_psnr, compute_ssim
-from src.core.capture import crop_roi
 from src.ui.line_profile_dock import LineProfilePlot
 from src.ui.main_window import CANVAS_SIZE, MainWindow
 
@@ -119,7 +118,7 @@ def test_line_profile_plot_paints_without_crashing_with_and_without_length(qtbot
     assert plot.length_px is None
 
 
-def test_status_bar_metrics_match_manual_computation_over_visible_roi(qtbot, tmp_path, samples_dir):
+def test_status_bar_metrics_match_manual_computation_over_full_image(qtbot, tmp_path, samples_dir):
     window = MainWindow(settings=make_settings(tmp_path))
     qtbot.addWidget(window)
     window.resize(900, 600)
@@ -128,21 +127,35 @@ def test_status_bar_metrics_match_manual_computation_over_visible_roi(qtbot, tmp
     window.load_folder_set(samples_dir)
     _load_dn(window, samples_dir)
     window._update_metrics()  # load_image() itself doesn't push a metrics refresh;
-    qtbot.wait(20)            # only MainWindow-orchestrated loads (file select/zoom) do
+    qtbot.waitUntil(lambda: window.metrics_worker is not None and not window.metrics_worker.isRunning(), timeout=10000)
 
     hq_panel, dn_panel = window.panels["HQ"], window.panels["DN"]
-    rect = hq_panel.view.visible_scene_rect()
-    x, y = int(rect.x()), int(rect.y())
-    w, h = max(1, round(rect.width())), max(1, round(rect.height()))
-    expected_psnr = compute_psnr(crop_roi(hq_panel.image_array, x, y, w, h), crop_roi(dn_panel.image_array, x, y, w, h))
-    expected_ssim = compute_ssim(crop_roi(hq_panel.image_array, x, y, w, h), crop_roi(dn_panel.image_array, x, y, w, h))
+    expected_psnr = compute_psnr(hq_panel.image_array, dn_panel.image_array)
+    expected_ssim = compute_ssim(hq_panel.image_array, dn_panel.image_array)
 
     text = window.metrics_label.text()
     assert f"{expected_psnr:.2f}" in text
     assert f"{expected_ssim:.3f}" in text
 
 
-def test_status_bar_metrics_update_live_on_zoom(qtbot, tmp_path, samples_dir):
+def test_status_bar_metrics_include_lpips(qtbot, tmp_path, samples_dir):
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+    window.load_folder_set(samples_dir)
+    _load_dn(window, samples_dir)
+    window._update_metrics()
+    qtbot.waitUntil(lambda: "LPIPS" in window.metrics_label.text(), timeout=10000)
+
+    text = window.metrics_label.text()
+    assert "LPIPS" in text
+    assert "LPIPS: —" not in text
+
+
+def test_status_bar_metrics_do_not_recompute_on_zoom(qtbot, tmp_path, samples_dir):
+    """Regression test: PSNR/SSIM/LPIPS used to be recomputed on every pan/zoom tick
+    (ROI-based), which took hundreds of ms and blocked the GUI thread badly enough to
+    make zooming itself feel broken. Metrics are now whole-image and only recomputed
+    on file-select/inference events — zooming must not retrigger them."""
     window = MainWindow(settings=make_settings(tmp_path))
     qtbot.addWidget(window)
     window.resize(900, 600)
@@ -150,16 +163,18 @@ def test_status_bar_metrics_update_live_on_zoom(qtbot, tmp_path, samples_dir):
     qtbot.waitExposed(window)
     window.load_folder_set(samples_dir)
     _load_dn(window, samples_dir)
-    qtbot.wait(20)
+    window._update_metrics()
+    qtbot.waitUntil(lambda: window.metrics_worker is not None and not window.metrics_worker.isRunning(), timeout=10000)
 
     before = window.metrics_label.text()
     hq_view = window.panels["HQ"].view
     hq_view.scale(2.0, 2.0)
     hq_view._broadcast()
-    qtbot.wait(20)
+    qtbot.wait(50)
     after = window.metrics_label.text()
 
-    assert before != after  # different visible ROI -> recomputed metrics
+    assert before == after
+    assert (window.metrics_worker is None) or not window.metrics_worker.isRunning()
 
 
 def test_status_bar_shows_placeholder_when_dn_not_loaded(qtbot, tmp_path, samples_dir):

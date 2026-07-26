@@ -37,10 +37,20 @@ def compute_snr(reference: np.ndarray, other: np.ndarray) -> float:
 
 _lpips_model = None
 _lpips_unavailable = False
+LPIPS_MAX_SIDE = 512  # AlexNet/LPIPS is designed for patch-scale inputs; running it on
+# a full multi-thousand-pixel SEM frame is both ~30x slower (measured: ~0.8s vs ~0.03s
+# for a 3000x3000 pair) and not the regime it was trained/calibrated for, so downscale
+# first rather than feeding it the raw image.
 
 
 def _to_lpips_tensor(arr: np.ndarray):
+    import cv2
     import torch
+
+    h, w = arr.shape[:2]
+    scale = LPIPS_MAX_SIDE / max(h, w)
+    if scale < 1.0:
+        arr = cv2.resize(arr, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
 
     lo, hi = float(arr.min()), float(arr.max())
     normalized = np.zeros(arr.shape, dtype=np.float32) if hi <= lo else ((arr - lo) / (hi - lo)).astype(np.float32)
