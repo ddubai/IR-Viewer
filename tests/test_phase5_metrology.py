@@ -17,7 +17,7 @@ from PyQt6.QtGui import QMouseEvent
 from src.analysis.line_profile import sample_line
 from src.analysis.metrics import compute_psnr, compute_ssim
 from src.ui.line_profile_dock import LineProfilePlot
-from src.ui.main_window import CANVAS_SIZE, MainWindow
+from src.ui.main_window import CANVAS_SIZE, METRICS_COMPUTING_TEXT, MainWindow
 
 
 def make_settings(tmp_path: Path) -> QSettings:
@@ -26,6 +26,16 @@ def make_settings(tmp_path: Path) -> QSettings:
 
 def _load_dn(window: MainWindow, samples_dir: Path, name: str = "sem_0001.tif") -> None:
     window.panels["DN"].load_image(samples_dir / "LQ" / name, CANVAS_SIZE)
+
+
+def _wait_for_metrics(qtbot, window: MainWindow) -> None:
+    """MetricsWorker.isRunning() can already report False before its queued
+    resultReady signal has actually been delivered to the main-thread slot (the
+    thread finishes and the flag flips before the event loop dispatches the
+    cross-thread signal) — waiting on isRunning() alone is a race that intermittently
+    reads the '지표 계산 중…' placeholder instead of the final text. Wait on the
+    label's actual content instead."""
+    qtbot.waitUntil(lambda: window.metrics_label.text() != METRICS_COMPUTING_TEXT, timeout=10000)
 
 
 def test_difference_map_toggle_shows_and_restores(qtbot, tmp_path, samples_dir):
@@ -127,7 +137,7 @@ def test_status_bar_metrics_match_manual_computation_over_full_image(qtbot, tmp_
     window.load_folder_set(samples_dir)
     _load_dn(window, samples_dir)
     window._update_metrics()  # load_image() itself doesn't push a metrics refresh;
-    qtbot.waitUntil(lambda: window.metrics_worker is not None and not window.metrics_worker.isRunning(), timeout=10000)
+    _wait_for_metrics(qtbot, window)
 
     hq_panel, dn_panel = window.panels["HQ"], window.panels["DN"]
     expected_psnr = compute_psnr(hq_panel.image_array, dn_panel.image_array)
@@ -144,7 +154,7 @@ def test_status_bar_metrics_include_lpips(qtbot, tmp_path, samples_dir):
     window.load_folder_set(samples_dir)
     _load_dn(window, samples_dir)
     window._update_metrics()
-    qtbot.waitUntil(lambda: "LPIPS" in window.metrics_label.text(), timeout=10000)
+    _wait_for_metrics(qtbot, window)
 
     text = window.metrics_label.text()
     assert "LPIPS" in text
@@ -164,7 +174,7 @@ def test_status_bar_metrics_do_not_recompute_on_zoom(qtbot, tmp_path, samples_di
     window.load_folder_set(samples_dir)
     _load_dn(window, samples_dir)
     window._update_metrics()
-    qtbot.waitUntil(lambda: window.metrics_worker is not None and not window.metrics_worker.isRunning(), timeout=10000)
+    _wait_for_metrics(qtbot, window)
 
     before = window.metrics_label.text()
     hq_view = window.panels["HQ"].view

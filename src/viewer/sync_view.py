@@ -72,6 +72,8 @@ class SyncGraphicsView(QGraphicsView):
     roiCaptured = pyqtSignal(QRectF, str)
     lineDrawn = pyqtSignal(QPointF, QPointF)
     viewChanged = pyqtSignal()
+    pointerMoved = pyqtSignal(QPointF)  # scene coords, for a status-bar pixel-value readout
+    pointerLeft = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -87,6 +89,7 @@ class SyncGraphicsView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setMouseTracking(True)  # so pointerMoved fires on hover, not just while dragging
         self.setHorizontalScrollBarPolicy(self._always_on())
         self.setVerticalScrollBarPolicy(self._always_on())
 
@@ -180,6 +183,7 @@ class SyncGraphicsView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self.pointerMoved.emit(self.mapToScene(event.pos()))
         if self._line_draw_mode and self._line_start is not None:
             end = self.mapToScene(event.pos())
             if self._temp_line_item is None:
@@ -199,6 +203,10 @@ class SyncGraphicsView(QGraphicsView):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.pointerLeft.emit()
+        super().leaveEvent(event)
 
     def apply_synced_state(self, transform: QTransform, center: QPointF) -> None:
         from PyQt6 import sip

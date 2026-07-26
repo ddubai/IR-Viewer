@@ -30,6 +30,7 @@ from src.inference.worker import InferenceWorker
 from src.matching.algorithms import ALGORITHMS, TemplateMatching, apply_shift
 from src.matching.worker import MatchingWorker
 from src.ui.file_list_dock import FileListDock
+from src.ui.histogram_dock import HistogramDock
 from src.ui.line_profile_dock import LineProfileDock
 from src.viewer.panel import ViewerPanel
 from src.viewer.sync_view import SyncGroup
@@ -107,6 +108,24 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.line_profile_dock)
         for role, panel in self.panels.items():
             panel.view.lineDrawn.connect(functools.partial(self._on_line_drawn, role))
+
+        self.histogram_dock = HistogramDock(self)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.histogram_dock)
+        self.tabifyDockWidget(self.file_dock, self.histogram_dock)
+        self.file_dock.raise_()
+
+        self._histogram_cache_key: tuple[str, int] | None = None
+        for role, panel in self.panels.items():
+            panel.view.pointerMoved.connect(functools.partial(self._on_pointer_moved, role))
+            panel.view.pointerLeft.connect(self._on_pointer_left)
+
+        # ---------- status bar: cursor pixel readout + zoom %, always cheap ----------
+        self.cursor_label = QLabel("", self)
+        self.zoom_label = QLabel("", self)
+        self.statusBar().addWidget(self.zoom_label)
+        self.statusBar().addWidget(self.cursor_label)
+        self.panels[METRICS_REFERENCE].view.viewChanged.connect(self._update_zoom_label)
+        self._update_zoom_label()
 
         self.metrics_label = QLabel(METRICS_PLACEHOLDER, self)
         self.statusBar().addPermanentWidget(self.metrics_label)
@@ -357,6 +376,36 @@ class MainWindow(QMainWindow):
                 panel.view.fitInView(panel.scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
                 panel.view._broadcast()
                 return
+
+    def _update_zoom_label(self) -> None:
+        scale = self.panels[METRICS_REFERENCE].view.transform().m11()
+        self.zoom_label.setText(f"확대: {scale * 100:.0f}%")
+
+    # ---------- cursor pixel-value readout ----------
+
+    def _on_pointer_moved(self, role: str, scene_pos: QPointF) -> None:
+        panel = self.panels[role]
+        arr = panel.image_array
+        if arr is None:
+            self.cursor_label.setText("")
+            return
+        x, y = int(scene_pos.x()), int(scene_pos.y())
+        h, w = arr.shape[:2]
+        if 0 <= x < w and 0 <= y < h:
+            self.cursor_label.setText(f"{role} ({x}, {y}) = {arr[y, x]}")
+            # np.histogram over a full 3000x3000 array is too slow to redo on every
+            # single mouse-move tick (same class of bug as the old ROI-metrics-on-
+            # viewChanged slowdown) — only recompute when the hovered image itself
+            # changes, not on every pixel the cursor crosses within it.
+            cache_key = (role, id(arr))
+            if self._histogram_cache_key != cache_key:
+                self._histogram_cache_key = cache_key
+                self.histogram_dock.show_for(role, arr)
+        else:
+            self.cursor_label.setText("")
+
+    def _on_pointer_left(self) -> None:
+        self.cursor_label.setText("")
 
     # ---------- folder / file loading ----------
 

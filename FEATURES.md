@@ -22,6 +22,9 @@ PyQt6 기반 SEM(전자현미경) 16-bit grayscale TIF 이미지 비교·정합�
 - **화면 맞춤**(`F`): 현재 이미지를 패널 크기에 꽉 차게 재조정.
 - **파일 목록 도킹**: 우측 도킹 패널. 좌우 화살표(`←`/`→`)로 다음/이전 파일 탐색. **현재 로드된 소스 전체에 공통으로 존재하는 파일만** 표시(HQ+LQ면 교집합, HQ+LQ+DN이면 셋 다 있는 파일만).
 - **레이아웃 영속화**: 창 크기/위치/도킹 배치가 `QSettings`로 종료 시 저장, 재시작 시 복원.
+- **상태바 커서 픽셀 리드아웃**: 패널 위에 마우스를 올리면 `역할 (x, y) = 원시값(raw 16-bit)`이 실시간으로 표시됨(줌/디스플레이 스케일링과 무관한 실제 픽셀 값).
+- **상태바 줌 % 표시**: 현재 배율을 `확대: NNN%`로 표시, 줌/화면맞춤 시 자동 갱신.
+- **히스토그램 도킹**: 마지막으로 마우스를 올린 패널의 강도 히스토그램(uint16 전체 범위 0–65535 기준, HQ/LQ/DN 간 직접 비교 가능)을 표시, 버튼으로 선형/로그 스케일 전환. 같은 이미지 위에서 커서를 움직이는 동안은 재계산하지 않고 호버 대상이 바뀔 때만 다시 계산(대용량 이미지에서 매 마우스 이동마다 재계산 시 GUI가 버벅이는 것을 방지).
 
 ### 폴더 로딩
 
@@ -64,7 +67,7 @@ src/
 ├── viewer/    # SyncGraphicsView(동기화 뷰), ViewerPanel — PyQt 위젯
 ├── core/      # TIF I/O, ROI 크롭/병합, QSettings, 로깅 설정 — 순수 함수
 ├── matching/  # 정합 알고리즘(algorithms.py, 순수) + QThread 워커(worker.py, 얇은 래퍼)
-├── analysis/  # PSNR/SSIM/SNR/LPIPS, Difference Map, Line Profile 샘플링 — 순수 함수
+├── analysis/  # PSNR/SSIM/SNR/LPIPS, Difference Map, Line Profile 샘플링, 히스토그램 — 순수 함수
 └── inference/ # 모델 로딩/추론(engine.py, 순수) + QThread 워커(worker.py, 얇은 래퍼)
 ```
 
@@ -74,9 +77,11 @@ src/
 
 - `tests/generate_dummy.py`: HQ/LQ 더미 SEM 이미지 30쌍 생성(`samples/`). `--variant`로 shift_small/shift_large/heavy_noise/lowres 등 정합 난이도가 다른 세트 추가 생성 가능(`samples_variants/`), ground-truth shift가 CSV로 함께 저장됨.
 - `tests/generate_dummy_model.py`: Restoration 모드 검증용 더미 `.pt`/`.onnx` 모델 생성.
-- 테스트 121개, `QT_QPA_PLATFORM=offscreen uv run pytest tests/`로 헤드리스 실행.
+- 테스트 126개, `QT_QPA_PLATFORM=offscreen uv run pytest tests/`로 헤드리스 실행.
 
 ## 알려진 한계
 
 - ROMA / MatchAnything 정합 알고리즘은 스텁(항상 offset 0).
 - Restoration 모드는 실제 학습된 모델 없이 더미 모델로만 검증됨.
+- (검토 후 보류) 썸네일 필름스트립: Geeqie의 파노라마 뷰에 해당하나, 대용량 16-bit TIF의 백그라운드 썸네일 생성/캐싱이 별도 엔지니어링 작업이라 현재 교집합 기반 텍스트 파일 목록 대비 이득이 크지 않다고 판단해 보류.
+- (검토 후 보류) FastStone 스타일 돋보기(magnifier) 툴: 이미 존재하는 커튼뷰/A-B Flicker/Difference Map이 픽셀 단위 비교 목적을 상당 부분 커버하고 있어 우선순위를 낮춤.
