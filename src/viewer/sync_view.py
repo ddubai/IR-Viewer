@@ -74,6 +74,7 @@ class SyncGraphicsView(QGraphicsView):
     viewChanged = pyqtSignal()
     pointerMoved = pyqtSignal(QPointF)  # scene coords, for a status-bar pixel-value readout
     pointerLeft = pyqtSignal()
+    panelActivated = pyqtSignal()  # click-to-select (Analysis mode's histogram/projection target)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -176,6 +177,8 @@ class SyncGraphicsView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.NoDrag if enabled else QGraphicsView.DragMode.ScrollHandDrag)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.panelActivated.emit()
         if self._line_draw_mode and event.button() == Qt.MouseButton.LeftButton:
             self._line_start = self.mapToScene(event.pos())
             event.accept()

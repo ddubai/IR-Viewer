@@ -7,7 +7,7 @@ import numpy as np
 import tifffile
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 
-from src.analysis.metrics import compute_lpips, compute_psnr, compute_snr, compute_ssim
+from src.analysis.metrics import compute_dists, compute_lpips, compute_psnr, compute_snr, compute_ssim
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples"
 
@@ -57,4 +57,13 @@ def test_lpips_returns_float_or_none_without_raising():
     # environment this legitimately may be unavailable. Either a real float score or
     # a graceful None is acceptable — a raised exception is not.
     result = compute_lpips(hq, lq)
+    assert result is None or isinstance(result, float)
+
+
+def test_dists_returns_float_or_none_without_raising():
+    hq = tifffile.imread(SAMPLES / "HQ" / "sem_0001.tif")
+    lq = tifffile.imread(SAMPLES / "LQ" / "sem_0001.tif")
+    # DISTS needs pretrained VGG16 weights fetched on first use; same offline-tolerant
+    # contract as compute_lpips above.
+    result = compute_dists(hq, lq)
     assert result is None or isinstance(result, float)

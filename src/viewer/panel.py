@@ -53,8 +53,57 @@ class CurtainHandle(QWidget):
         event.accept()
 
 
+BAND_HALF_WIDTH = 15  # image-pixel half-width of a projection band (Analysis mode);
+# the sampled range is [center - BAND_HALF_WIDTH, center + BAND_HALF_WIDTH).
+BAND_HANDLE_MIN_THICKNESS = 6  # viewport px, so the handle stays grabbable when zoomed out
+
+
+class ProjectionBandHandle(QWidget):
+    """Draggable band selector for Analysis mode's banded X/Y projection tools.
+    "horizontal" bands run the width of the view and are dragged vertically (pick a
+    y-range -> x-projection); "vertical" bands run the height of the view and are
+    dragged horizontally (pick an x-range -> y-projection). Modeled directly on
+    CurtainHandle above."""
+
+    positionChanged = pyqtSignal(float)  # new band-center position, in scene coordinates
+
+    def __init__(self, panel: "ViewerPanel", orientation: str) -> None:
+        super().__init__(panel.view.viewport())
+        self.panel = panel
+        self.orientation = orientation
+        if orientation == "horizontal":
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        else:
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        self.setStyleSheet("background: rgba(230, 160, 40, 0.4);")
+        self._dragging = False
+        self.hide()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._dragging = True
+        event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not self._dragging:
+            return
+        local = self.mapToParent(event.pos())
+        if self.orientation == "horizontal":
+            scene_pt = self.panel.view.mapToScene(0, local.y())
+            self.positionChanged.emit(scene_pt.y())
+        else:
+            scene_pt = self.panel.view.mapToScene(local.x(), 0)
+            self.positionChanged.emit(scene_pt.x())
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._dragging = False
+        event.accept()
+
+
 class ViewerPanel(QWidget):
     captureSaved = pyqtSignal(str)
+    yBandMoved = pyqtSignal(float)  # band center, scene/image y-coordinate
+    xBandMoved = pyqtSignal(float)  # band center, scene/image x-coordinate
 
     def __init__(
         self,
@@ -84,6 +133,22 @@ class ViewerPanel(QWidget):
         self.curtain_enabled = False
         self.curtain_pos = 0.5
         self._curtain_source_pixmap: QPixmap | None = None
+
+        # Analysis-mode processing preview (Otsu binarization / smoothing), applied to
+        # this panel's *own* image only — kept separate from image_array so the raw
+        # loaded data is never overwritten; "결과로 저장" writes processed_array out.
+        self.processed_active: str | None = None
+        self.processed_array: np.ndarray | None = None
+
+        # Analysis-mode banded-projection selectors (y-band -> x-projection and
+        # x-band -> y-projection), one pair per panel; only the currently-active
+        # panel's band is ever shown (see MainWindow._on_panel_activated).
+        self.y_band_handle = ProjectionBandHandle(self, "horizontal")
+        self.x_band_handle = ProjectionBandHandle(self, "vertical")
+        self.y_band_handle.positionChanged.connect(self._on_y_band_dragged)
+        self.x_band_handle.positionChanged.connect(self._on_x_band_dragged)
+        self._y_band_center: float | None = None
+        self._x_band_center: float | None = None
 
         self.label = QLabel(role, self)
         self.label.setStyleSheet(
@@ -132,6 +197,19 @@ class ViewerPanel(QWidget):
             self.pixmap_item = self.scene.addPixmap(pixmap)
         else:
             self.pixmap_item.setPixmap(pixmap)
+
+    def active_array(self) -> np.ndarray | None:
+        """The array Analysis-mode tools (histogram/projection) should read: the
+        current Otsu/blur preview if one is applied, otherwise the panel's own
+        loaded image. Curtain/diffmap/flicker previews don't affect this — those are
+        transient comparison overlays, not a working image to analyze."""
+        return self.processed_array if self.processed_active is not None else self.image_array
+
+    # ---------- panel activation (click-to-select; Analysis mode's histogram/
+    # projection tools operate on whichever panel was last clicked) ----------
+
+    def set_active(self, active: bool) -> None:
+        self.view.setStyleSheet("border: 2px solid #57d1d6;" if active else "")
 
     # ---------- ROI drag-capture (spec: 'C') ----------
 
@@ -195,6 +273,19 @@ class ViewerPanel(QWidget):
             self.restore_own_pixmap()
             self.diff_map_active = False
 
+    # ---------- Analysis-mode processing preview (Otsu / smoothing) ----------
+
+    def show_processed(self, kind: str, arr: np.ndarray) -> None:
+        self.processed_active = kind
+        self.processed_array = arr
+        self.preview_pixmap(QPixmap.fromImage(to_display_qimage(arr)))
+
+    def hide_processed(self) -> None:
+        if self.processed_active is not None:
+            self.processed_active = None
+            self.processed_array = None
+            self.restore_own_pixmap()
+
     # ---------- curtain view ----------
 
     def set_curtain_source(self, pixmap: QPixmap) -> None:
@@ -231,3 +322,56 @@ class ViewerPanel(QWidget):
             return
         self.curtain_item.setVisible(True)
         self.curtain_item.setPixmap(self._curtain_source_pixmap.copy(0, 0, cut, h))
+
+    # ---------- Analysis-mode banded projection (y-range -> x-projection / x-range ->
+    # y-projection), draggable band selector on this panel's own view ----------
+
+    def _default_band_center(self) -> tuple[float, float]:
+        h, w = (self.image_array.shape[:2] if self.image_array is not None else (0, 0))
+        return h / 2, w / 2
+
+    def enable_y_band(self, enabled: bool) -> None:
+        self.y_band_handle.setVisible(enabled)
+        if enabled and self._y_band_center is None:
+            self._y_band_center, _ = self._default_band_center()
+        if enabled:
+            self._refresh_y_band()
+            self.yBandMoved.emit(self._y_band_center)
+
+    def enable_x_band(self, enabled: bool) -> None:
+        self.x_band_handle.setVisible(enabled)
+        if enabled and self._x_band_center is None:
+            _, self._x_band_center = self._default_band_center()
+        if enabled:
+            self._refresh_x_band()
+            self.xBandMoved.emit(self._x_band_center)
+
+    def _on_y_band_dragged(self, scene_y: float) -> None:
+        self._y_band_center = scene_y
+        self._refresh_y_band()
+        self.yBandMoved.emit(scene_y)
+
+    def _on_x_band_dragged(self, scene_x: float) -> None:
+        self._x_band_center = scene_x
+        self._refresh_x_band()
+        self.xBandMoved.emit(scene_x)
+
+    def _band_thickness_px(self) -> int:
+        scale = self.view.transform().m11()
+        return max(BAND_HANDLE_MIN_THICKNESS, round(2 * BAND_HALF_WIDTH * scale))
+
+    def _refresh_y_band(self) -> None:
+        if self._y_band_center is None:
+            return
+        thickness = self._band_thickness_px()
+        self.y_band_handle.setFixedSize(self.view.viewport().width(), thickness)
+        top_left = self.view.mapFromScene(0, self._y_band_center)
+        self.y_band_handle.move(0, top_left.y() - thickness // 2)
+
+    def _refresh_x_band(self) -> None:
+        if self._x_band_center is None:
+            return
+        thickness = self._band_thickness_px()
+        self.x_band_handle.setFixedSize(thickness, self.view.viewport().height())
+        top_left = self.view.mapFromScene(self._x_band_center, 0)
+        self.x_band_handle.move(top_left.x() - thickness // 2, 0)

@@ -1,4 +1,4 @@
-"""Pure (UI-independent) image-quality metrics: PSNR, SSIM, SNR, LPIPS.
+"""Pure (UI-independent) image-quality metrics: PSNR, SSIM, SNR, LPIPS, DISTS.
 
 No PyQt imports here by design (see CLAUDE.md "Architecture direction").
 """
@@ -78,4 +78,48 @@ def compute_lpips(reference: np.ndarray, other: np.ndarray) -> float | None:
     except Exception as exc:  # pragma: no cover - depends on network/weights availability
         logger.warning("LPIPS unavailable ({}); will report None going forward", exc)
         _lpips_unavailable = True
+        return None
+
+
+_dists_model = None
+_dists_unavailable = False
+DISTS_MAX_SIDE = 512  # same rationale as LPIPS: a VGG16-backed perceptual metric is
+# calibrated for patch-scale inputs, not multi-thousand-pixel SEM frames — downscale first.
+
+
+def _to_dists_tensor(arr: np.ndarray):
+    import cv2
+    import torch
+
+    h, w = arr.shape[:2]
+    scale = DISTS_MAX_SIDE / max(h, w)
+    if scale < 1.0:
+        arr = cv2.resize(arr, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
+
+    lo, hi = float(arr.min()), float(arr.max())
+    # DISTS expects inputs in [0, 1] (its own forward() applies ImageNet mean/std
+    # internally), unlike LPIPS's [-1, 1] convention above.
+    normalized = np.zeros(arr.shape, dtype=np.float32) if hi <= lo else ((arr - lo) / (hi - lo)).astype(np.float32)
+    tensor = torch.from_numpy(normalized)[None, None, :, :].repeat(1, 3, 1, 1)  # grayscale -> 3-channel
+    return tensor
+
+
+def compute_dists(reference: np.ndarray, other: np.ndarray) -> float | None:
+    """Returns None (rather than raising) if the DISTS model can't be loaded, e.g. no
+    network access to fetch pretrained VGG16 weights on first use — mirrors compute_lpips."""
+    global _dists_model, _dists_unavailable
+    if _dists_unavailable:
+        return None
+    try:
+        import torch
+        from DISTS_pytorch import DISTS
+
+        if _dists_model is None:
+            _dists_model = DISTS()
+        with torch.no_grad():
+            result = _dists_model(_to_dists_tensor(reference), _to_dists_tensor(other))
+        return float(result.item())
+    except Exception as exc:  # pragma: no cover - depends on network/weights availability
+        logger.warning("DISTS unavailable ({}); will report None going forward", exc)
+        _dists_unavailable = True
         return None

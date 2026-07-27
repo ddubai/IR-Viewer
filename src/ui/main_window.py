@@ -23,6 +23,8 @@ from PyQt6.QtWidgets import (
 )
 
 from src.analysis.line_profile import sample_line
+from src.analysis.processing import gaussian_blur, otsu_binarize
+from src.analysis.projection import x_projection, y_projection
 from src.analysis.worker import MetricsWorker
 from src.core.capture import crop_roi, merge_side_by_side, save_tif
 from src.core.settings import default_settings, restore_window_state, save_window_state
@@ -32,7 +34,8 @@ from src.matching.worker import MatchingWorker
 from src.ui.file_list_dock import FileListDock
 from src.ui.histogram_dock import HistogramDock
 from src.ui.line_profile_dock import LineProfileDock
-from src.viewer.panel import ViewerPanel
+from src.ui.projection_dock import ProjectionDock
+from src.viewer.panel import BAND_HALF_WIDTH, ViewerPanel
 from src.viewer.sync_view import SyncGroup
 
 ROLES = ["HQ", "LQ", "DN"]
@@ -41,7 +44,7 @@ FLICKER_TARGET, FLICKER_SOURCE = "DN", "HQ"
 CURTAIN_TARGET, CURTAIN_SOURCE = "DN", "HQ"
 DIFFMAP_TARGET, DIFFMAP_SOURCE = "DN", "HQ"
 METRICS_REFERENCE, METRICS_TARGET = "HQ", "DN"
-METRICS_PLACEHOLDER = "PSNR: — · SSIM: — · SNR: — · LPIPS: —"
+METRICS_PLACEHOLDER = "PSNR: — · SSIM: — · SNR: — · LPIPS: — · DISTS: —"
 METRICS_COMPUTING_TEXT = "지표 계산 중…"
 # The aligned output of a matching run has no dedicated 3rd role of its own in this
 # fixed HQ/LQ/DN layout, so it's surfaced through the DN slot once a run completes.
@@ -55,11 +58,17 @@ LINE_PROFILE_SAMPLES = 200
 # loading, split/fit, capture/merge-save, curtain/diffmap/line-profile) stays
 # visible in every mode; only a small mode-specific toolbar segment swaps.
 MODES = [
-    ("viewer", "Viewer", "HQ/LQ/DN 비교 워크플로우"),
+    ("pair", "Pair", "HQ/LQ 2-way 비교"),
+    ("ir", "IR", "HQ/LQ/SR·DN 3-way 비교 (Image Restoration)"),
+    ("measure", "Measure", "HQ/LQ/SR·DN 비교 + result 폴더 토글 계측"),
     ("matching", "Matching", "정합(등록) 워크플로우 — HQ/LQ를 정렬"),
-    ("restoration", "Restoration", "학습된 모델로 LQ를 복원/추론"),
+    ("sr_dn_inference", "SR/DN Inference", "학습된 모델로 LQ를 복원/추론"),
+    ("analysis", "Analysis", "히스토그램/프로젝션/이진화 등 분석 도구"),
 ]
 DEFAULT_MODE = "matching"
+# Only modes whose panel set the user explicitly specified force a default split on
+# entry; Matching/SR-DN Inference/Analysis leave whatever split the user last chose.
+MODE_DEFAULT_SPLIT = {"pair": 2, "ir": 3, "measure": 3}
 INFERENCE_TARGET_ROLE = "DN"
 INFERENCE_SOURCE_ROLE = "LQ"
 ROI_INFERENCE_PANEL = "LQ"
@@ -67,6 +76,17 @@ ROI_INFERENCE_PANEL = "LQ"
 # taller than a text-only tool button; without this, switching to a shorter/empty
 # segment shrinks the toolbar, resizing the central widget and churning scroll state).
 TOOLBAR_SEGMENT_HEIGHT = 26
+
+# ---------- Measure mode: HQ/SR·DN "result" subfolder toggle ----------
+# result 파일 위치: {role 폴더}/result/{동일 파일명}. 토글 시 이 경로가 있으면 표시,
+# 없으면 토글을 되돌리고 경고 로그만 남긴다.
+RESULT_TOGGLE_ROLES = ("HQ", "DN")
+
+# ---------- Analysis mode: X/Y projection tool identifiers ----------
+PROJECTION_X_FULL = "x_full"
+PROJECTION_Y_FULL = "y_full"
+PROJECTION_Y_BAND = "y_band_x"  # a y-range band -> x-projection within that band
+PROJECTION_X_BAND = "x_band_y"  # an x-range band -> y-projection within that band
 
 
 class MainWindow(QMainWindow):
@@ -86,6 +106,11 @@ class MainWindow(QMainWindow):
         self.mode = DEFAULT_MODE
         self.inference_model_path: Path | None = None
         self.inference_worker = None
+
+        self._current_filename: str | None = None
+        self.result_view_active: dict[str, bool] = {role: False for role in RESULT_TOGGLE_ROLES}
+        self.active_role: str | None = None  # click-selected panel (Analysis mode target)
+        self.projection_mode: str | None = None
 
         self.sync_group = SyncGroup()
         self.panels: dict[str, ViewerPanel] = {
@@ -112,12 +137,18 @@ class MainWindow(QMainWindow):
         self.histogram_dock = HistogramDock(self)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.histogram_dock)
         self.tabifyDockWidget(self.file_dock, self.histogram_dock)
+
+        self.projection_dock = ProjectionDock(self)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.projection_dock)
+        self.tabifyDockWidget(self.file_dock, self.projection_dock)
         self.file_dock.raise_()
 
-        self._histogram_cache_key: tuple[str, int] | None = None
         for role, panel in self.panels.items():
             panel.view.pointerMoved.connect(functools.partial(self._on_pointer_moved, role))
             panel.view.pointerLeft.connect(self._on_pointer_left)
+            panel.view.panelActivated.connect(functools.partial(self._on_panel_activated, role))
+            panel.yBandMoved.connect(self._on_band_moved)
+            panel.xBandMoved.connect(self._on_band_moved)
 
         # ---------- status bar: cursor pixel readout + zoom %, always cheap ----------
         self.cursor_label = QLabel("", self)
@@ -255,17 +286,62 @@ class MainWindow(QMainWindow):
         self.action_open_model.setToolTip("학습된 TorchScript(.pt) 또는 ONNX(.onnx) 가중치를 불러옵니다")
         self.action_open_model.triggered.connect(self.open_model_file)
         toolbar.addAction(self.action_open_model)
-        self.mode_segment_actions["restoration"].append(self.action_open_model)
+        self.mode_segment_actions["sr_dn_inference"].append(self.action_open_model)
         self.action_infer_full = QAction("전체 이미지 추론", self)
         self.action_infer_full.setToolTip("불러온 LQ 전체 이미지에 모델을 실행해 DN에 표시합니다")
         self.action_infer_full.triggered.connect(lambda: self.run_inference(roi=None))
         toolbar.addAction(self.action_infer_full)
-        self.mode_segment_actions["restoration"].append(self.action_infer_full)
+        self.mode_segment_actions["sr_dn_inference"].append(self.action_infer_full)
         self.action_roi_infer = QAction("ROI 추론", self, checkable=True)
         self.action_roi_infer.setToolTip("드래그한 영역에만 모델을 실행합니다")
         self.action_roi_infer.triggered.connect(self.begin_roi_inference)
         toolbar.addAction(self.action_roi_infer)
-        self.mode_segment_actions["restoration"].append(self.action_roi_infer)
+        self.mode_segment_actions["sr_dn_inference"].append(self.action_roi_infer)
+
+        # ---- Measure mode: per-role toggle between the normal image and its
+        # {role}/result/{filename} counterpart (see RESULT_TOGGLE_ROLES) ----
+        toolbar.addAction(self.action_toggle_hq_result)
+        self.mode_segment_actions["measure"].append(self.action_toggle_hq_result)
+        toolbar.addAction(self.action_toggle_dn_result)
+        self.mode_segment_actions["measure"].append(self.action_toggle_dn_result)
+
+        # ---- Analysis mode: histogram (always-on for the active panel, via the
+        # Histogram dock) + X/Y projection (whole-image or banded) + Otsu/blur
+        # preview + save-as-result, all operating on the clicked ("activated") panel ----
+        self.projection_actions: dict[str, QAction] = {}
+        proj_specs = [
+            (PROJECTION_X_FULL, "X Projection", "활성 패널 전체의 열(column)별 평균 밝기"),
+            (PROJECTION_Y_FULL, "Y Projection", "활성 패널 전체의 행(row)별 평균 밝기"),
+            (PROJECTION_Y_BAND, "Y-band → X Proj.", "드래그 가능한 y-구간 밴드 안에서만 X projection"),
+            (PROJECTION_X_BAND, "X-band → Y Proj.", "드래그 가능한 x-구간 밴드 안에서만 Y projection"),
+        ]
+        for key, label, tooltip in proj_specs:
+            action = QAction(label, self, checkable=True)
+            action.setToolTip(tooltip)
+            action.triggered.connect(functools.partial(self.toggle_projection_mode, key))
+            toolbar.addAction(action)
+            self.mode_segment_actions["analysis"].append(action)
+            self.projection_actions[key] = action
+
+        self.action_otsu = QAction("Otsu 이진화", self, checkable=True)
+        self.action_otsu.setToolTip("활성 패널에 Otsu 임계값 이진화를 미리보기로 적용")
+        self.action_otsu.triggered.connect(self.toggle_otsu)
+        toolbar.addAction(self.action_otsu)
+        self.mode_segment_actions["analysis"].append(self.action_otsu)
+
+        self.action_blur = QAction("스무딩/블러", self, checkable=True)
+        self.action_blur.setToolTip("활성 패널에 가우시안 블러를 미리보기로 적용")
+        self.action_blur.triggered.connect(self.toggle_blur)
+        toolbar.addAction(self.action_blur)
+        self.mode_segment_actions["analysis"].append(self.action_blur)
+
+        self.action_save_result = QAction("결과로 저장", self)
+        self.action_save_result.setToolTip(
+            "Otsu/블러 처리 결과를 활성 패널 역할의 result/ 폴더에 저장 (Measure 모드 토글에서 사용 가능)"
+        )
+        self.action_save_result.triggered.connect(self.save_processed_as_result)
+        toolbar.addAction(self.action_save_result)
+        self.mode_segment_actions["analysis"].append(self.action_save_result)
 
         self._apply_mode_visibility()
 
@@ -279,6 +355,8 @@ class MainWindow(QMainWindow):
         self.mode = name
         self.mode_actions[name].setChecked(True)
         self._apply_mode_visibility()
+        if name in MODE_DEFAULT_SPLIT:
+            self.set_split(MODE_DEFAULT_SPLIT[name])
         logger.info("Switched to {} mode", name)
 
     def _apply_mode_visibility(self) -> None:
@@ -357,6 +435,14 @@ class MainWindow(QMainWindow):
             "M", self.toggle_correction_mode, text="수동 보정 모드 (M)",
             tooltip="켜진 동안 방향키로 LQ를 sub-pixel 단위로 이동 (M)", checkable=True,
         )
+        self.action_toggle_hq_result = self._add_shortcut(
+            "R", functools.partial(self.toggle_result_view, "HQ"), text="HQ Result 토글 (R)",
+            tooltip="HQ/result/{파일명}이 있으면 그것으로, 없으면 원본으로 전환 (R)", checkable=True,
+        )
+        self.action_toggle_dn_result = self._add_shortcut(
+            "Shift+R", functools.partial(self.toggle_result_view, "DN"), text="SR/DN Result 토글 (⇧R)",
+            tooltip="DN/result/{파일명}이 있으면 그것으로, 없으면 원본으로 전환 (⇧R)", checkable=True,
+        )
 
     # ---------- split mode / zoom ----------
 
@@ -393,19 +479,159 @@ class MainWindow(QMainWindow):
         h, w = arr.shape[:2]
         if 0 <= x < w and 0 <= y < h:
             self.cursor_label.setText(f"{role} ({x}, {y}) = {arr[y, x]}")
-            # np.histogram over a full 3000x3000 array is too slow to redo on every
-            # single mouse-move tick (same class of bug as the old ROI-metrics-on-
-            # viewChanged slowdown) — only recompute when the hovered image itself
-            # changes, not on every pixel the cursor crosses within it.
-            cache_key = (role, id(arr))
-            if self._histogram_cache_key != cache_key:
-                self._histogram_cache_key = cache_key
-                self.histogram_dock.show_for(role, arr)
         else:
             self.cursor_label.setText("")
 
     def _on_pointer_left(self) -> None:
         self.cursor_label.setText("")
+
+    # ---------- panel activation (click-to-select; Analysis mode's histogram and
+    # X/Y projection tools operate on whichever panel was last clicked) ----------
+
+    def _on_panel_activated(self, role: str) -> None:
+        if self.active_role == role:
+            return
+        previous = self.active_role
+        if previous is not None:
+            self.panels[previous].set_active(False)
+            if self.projection_mode == PROJECTION_Y_BAND:
+                self.panels[previous].enable_y_band(False)
+            elif self.projection_mode == PROJECTION_X_BAND:
+                self.panels[previous].enable_x_band(False)
+        self.active_role = role
+        self.panels[role].set_active(True)
+        if self.projection_mode == PROJECTION_Y_BAND:
+            self.panels[role].enable_y_band(True)
+        elif self.projection_mode == PROJECTION_X_BAND:
+            self.panels[role].enable_x_band(True)
+        self._refresh_active_panel_tools()
+
+    def _refresh_active_panel_tools(self) -> None:
+        role = self.active_role
+        if role is None:
+            self.histogram_dock.clear()
+            self.projection_dock.clear()
+            return
+        arr = self.panels[role].active_array()
+        if arr is not None:
+            self.histogram_dock.show_for(role, arr)
+        else:
+            self.histogram_dock.clear()
+        self._refresh_projection()
+
+    # ---------- X/Y projection, whole-image or banded (Analysis mode) ----------
+
+    def toggle_projection_mode(self, name: str) -> None:
+        self._set_projection_mode(None if self.projection_mode == name else name)
+
+    def _set_projection_mode(self, mode: str | None) -> None:
+        for panel in self.panels.values():
+            panel.enable_y_band(False)
+            panel.enable_x_band(False)
+        self.projection_mode = mode
+        for name, action in self.projection_actions.items():
+            action.setChecked(name == mode)
+        if self.active_role is not None:
+            if mode == PROJECTION_Y_BAND:
+                self.panels[self.active_role].enable_y_band(True)
+            elif mode == PROJECTION_X_BAND:
+                self.panels[self.active_role].enable_x_band(True)
+        self._refresh_projection()
+
+    def _on_band_moved(self, _value: float) -> None:
+        self._refresh_projection()
+
+    def _refresh_projection(self) -> None:
+        role = self.active_role
+        if role is None or self.projection_mode is None:
+            self.projection_dock.clear()
+            return
+        panel = self.panels[role]
+        arr = panel.active_array()
+        if arr is None:
+            self.projection_dock.clear()
+            return
+        if self.projection_mode == PROJECTION_X_FULL:
+            self.projection_dock.show_for(role, "x", x_projection(arr))
+        elif self.projection_mode == PROJECTION_Y_FULL:
+            self.projection_dock.show_for(role, "y", y_projection(arr))
+        elif self.projection_mode == PROJECTION_Y_BAND:
+            center = panel._y_band_center if panel._y_band_center is not None else arr.shape[0] / 2
+            y0, y1 = int(center - BAND_HALF_WIDTH), int(center + BAND_HALF_WIDTH)
+            self.projection_dock.show_for(role, "x", x_projection(arr, y0, y1), band=(y0, y1))
+        elif self.projection_mode == PROJECTION_X_BAND:
+            center = panel._x_band_center if panel._x_band_center is not None else arr.shape[1] / 2
+            x0, x1 = int(center - BAND_HALF_WIDTH), int(center + BAND_HALF_WIDTH)
+            self.projection_dock.show_for(role, "y", y_projection(arr, x0, x1), band=(x0, x1))
+
+    # ---------- Otsu binarization / smoothing preview + save-as-result (Analysis mode) ----------
+
+    def toggle_otsu(self) -> None:
+        self._toggle_processing("otsu", otsu_binarize)
+
+    def toggle_blur(self) -> None:
+        self._toggle_processing("blur", lambda arr: gaussian_blur(arr, ksize=5))
+
+    def _toggle_processing(self, kind: str, fn) -> None:
+        role = self.active_role
+        if role is None:
+            logger.warning("Analysis: 먼저 패널을 클릭해 활성화하세요")
+            self.action_otsu.setChecked(False)
+            self.action_blur.setChecked(False)
+            return
+        panel = self.panels[role]
+        if panel.processed_active == kind:
+            panel.hide_processed()
+        elif panel.image_array is not None:
+            panel.show_processed(kind, fn(panel.image_array))
+        self.action_otsu.setChecked(panel.processed_active == "otsu")
+        self.action_blur.setChecked(panel.processed_active == "blur")
+        self._refresh_active_panel_tools()
+
+    def save_processed_as_result(self) -> None:
+        role = self.active_role
+        if role is None or self._current_filename is None:
+            return
+        panel = self.panels[role]
+        if panel.processed_array is None:
+            logger.warning("Analysis: 저장할 처리 결과가 없습니다 (Otsu 이진화/스무딩을 먼저 적용하세요)")
+            return
+        src_dir = self.sources.get(role)
+        if src_dir is None:
+            return
+        out_dir = src_dir / "result"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / self._current_filename
+        save_tif(panel.processed_array, out_path)
+        logger.info("Saved processed result -> {}", out_path)
+
+    # ---------- Measure mode: HQ/SR·DN "result" subfolder toggle ----------
+
+    def _result_path_for(self, role: str, filename: str) -> Path | None:
+        src_dir = self.sources.get(role)
+        if src_dir is None:
+            return None
+        candidate = src_dir / "result" / filename
+        return candidate if candidate.exists() else None
+
+    def toggle_result_view(self, role: str) -> None:
+        if role not in RESULT_TOGGLE_ROLES:
+            return
+        self.result_view_active[role] = not self.result_view_active[role]
+        if self._current_filename is not None:
+            if self.result_view_active[role] and self._result_path_for(role, self._current_filename) is None:
+                logger.warning("Measure: {}/result/{} 가 없습니다", role, self._current_filename)
+                self.result_view_active[role] = False
+            else:
+                self._load_panel_file(role, self._current_filename)
+                self._update_metrics(log=True)
+                if self.active_role == role:
+                    self._refresh_active_panel_tools()
+        self._sync_result_toggle_actions()
+
+    def _sync_result_toggle_actions(self) -> None:
+        self.action_toggle_hq_result.setChecked(self.result_view_active.get("HQ", False))
+        self.action_toggle_dn_result.setChecked(self.result_view_active.get("DN", False))
 
     # ---------- folder / file loading ----------
 
@@ -456,15 +682,28 @@ class MainWindow(QMainWindow):
     def _on_file_selected(self, name: str) -> None:
         self.correction_mode = False  # switching images invalidates any in-progress nudge
         self.action_correction.setChecked(False)
-        for role, panel in self.panels.items():
-            src_dir = self.sources.get(role)
-            if src_dir is None:
-                continue
-            path = src_dir / name
-            if path.exists():
-                panel.load_image(path, CANVAS_SIZE)
+        self._current_filename = name
+        for role in ROLES:
+            self._load_panel_file(role, name)
         self.line_profile_dock.plot.clear()  # previous line no longer corresponds to the new image
         self._update_metrics(log=True)
+        self._refresh_active_panel_tools()
+
+    def _load_panel_file(self, role: str, name: str) -> None:
+        """Loads `name` for `role`, honoring an active Measure-mode result-view
+        toggle: if result_view_active[role] and {role}/result/{name} exists, that's
+        shown instead of the normal top-level image."""
+        panel = self.panels[role]
+        src_dir = self.sources.get(role)
+        if src_dir is None:
+            return
+        path = src_dir / name
+        if self.result_view_active.get(role):
+            result_path = self._result_path_for(role, name)
+            if result_path is not None:
+                path = result_path
+        if path.exists():
+            panel.load_image(path, CANVAS_SIZE)
 
     # ---------- ROI capture / merge save (spec: 'C', 'Ctrl+Shift+S') ----------
 
@@ -609,15 +848,19 @@ class MainWindow(QMainWindow):
             # Window closed (or torn down in a test) while the background
             # MetricsWorker was still running; nothing left to update.
             return
-        psnr, ssim, snr, lpips = result["psnr"], result["ssim"], result["snr"], result["lpips"]
+        psnr, ssim, snr = result["psnr"], result["ssim"], result["snr"]
+        lpips, dists = result["lpips"], result["dists"]
         psnr_text = "inf" if psnr == float("inf") else f"{psnr:.2f} dB"
         snr_text = "inf" if snr == float("inf") else f"{snr:.2f} dB"
         lpips_text = f"{lpips:.3f}" if lpips is not None else "N/A"
-        self.metrics_label.setText(f"PSNR: {psnr_text} · SSIM: {ssim:.3f} · SNR: {snr_text} · LPIPS: {lpips_text}")
+        dists_text = f"{dists:.3f}" if dists is not None else "N/A"
+        self.metrics_label.setText(
+            f"PSNR: {psnr_text} · SSIM: {ssim:.3f} · SNR: {snr_text} · LPIPS: {lpips_text} · DISTS: {dists_text}"
+        )
         if log:
             logger.info(
-                "Metrics ({} vs {}, full image): PSNR={}, SSIM={:.4f}, SNR={}, LPIPS={}",
-                METRICS_REFERENCE, METRICS_TARGET, psnr_text, ssim, snr_text, lpips_text,
+                "Metrics ({} vs {}, full image): PSNR={}, SSIM={:.4f}, SNR={}, LPIPS={}, DISTS={}",
+                METRICS_REFERENCE, METRICS_TARGET, psnr_text, ssim, snr_text, lpips_text, dists_text,
             )
 
     # ---------- matching pipeline ----------

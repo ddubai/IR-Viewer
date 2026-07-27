@@ -12,11 +12,11 @@ from __future__ import annotations
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from src.analysis.metrics import compute_lpips, compute_psnr, compute_snr, compute_ssim
+from src.analysis.metrics import compute_dists, compute_lpips, compute_psnr, compute_snr, compute_ssim
 
 
 class MetricsWorker(QThread):
-    resultReady = pyqtSignal(object)  # dict: psnr, ssim, snr, lpips
+    resultReady = pyqtSignal(object)  # dict: psnr, ssim, snr, lpips, dists
 
     def __init__(self, reference: np.ndarray, target: np.ndarray, parent=None) -> None:
         super().__init__(parent)
@@ -29,5 +29,6 @@ class MetricsWorker(QThread):
             "ssim": compute_ssim(self.reference, self.target),
             "snr": compute_snr(self.reference, self.target),
             "lpips": compute_lpips(self.reference, self.target),
+            "dists": compute_dists(self.reference, self.target),
         }
         self.resultReady.emit(result)

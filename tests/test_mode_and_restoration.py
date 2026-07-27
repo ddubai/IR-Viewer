@@ -18,29 +18,33 @@ def make_settings(tmp_path: Path) -> QSettings:
 # ---------- mode switching ----------
 
 
+ALL_MODES = ("pair", "ir", "measure", "matching", "sr_dn_inference", "analysis")
+
+
 def test_default_mode_is_matching(qtbot, tmp_path):
     window = MainWindow(settings=make_settings(tmp_path))
     qtbot.addWidget(window)
     assert window.mode == "matching"
-    assert window.mode_actions["matching"].isChecked() is True
-    assert window.mode_actions["viewer"].isChecked() is False
-    assert window.mode_actions["restoration"].isChecked() is False
+    for name in ALL_MODES:
+        assert window.mode_actions[name].isChecked() is (name == "matching")
 
 
-def test_mode_buttons_are_ordered_viewer_matching_restoration(qtbot, tmp_path):
+def test_mode_buttons_are_ordered_pair_ir_measure_matching_sr_dn_inference_analysis(qtbot, tmp_path):
     from PyQt6.QtWidgets import QToolBar
 
     window = MainWindow(settings=make_settings(tmp_path))
     qtbot.addWidget(window)
     toolbar = window.findChild(QToolBar, "MainToolBar")
     mode_actions_in_toolbar_order = [a for a in toolbar.actions() if a in window.mode_actions.values()]
-    assert [a.text() for a in mode_actions_in_toolbar_order] == ["Viewer", "Matching", "Restoration"]
+    assert [a.text() for a in mode_actions_in_toolbar_order] == [
+        "Pair", "IR", "Measure", "Matching", "SR/DN Inference", "Analysis",
+    ]
 
 
 def test_mode_actions_are_mutually_exclusive(qtbot, tmp_path):
     window = MainWindow(settings=make_settings(tmp_path))
     qtbot.addWidget(window)
-    for name in ("viewer", "restoration", "matching"):
+    for name in ALL_MODES:
         window.set_mode(name)
         for candidate in window.mode_actions:
             assert window.mode_actions[candidate].isChecked() is (candidate == name)
@@ -52,16 +56,24 @@ def test_switching_mode_shows_only_that_modes_segment(qtbot, tmp_path):
 
     window.set_mode("matching")
     assert all(a.isVisible() for a in window.mode_segment_actions["matching"])
-    assert all(not a.isVisible() for a in window.mode_segment_actions["restoration"])
+    assert all(not a.isVisible() for a in window.mode_segment_actions["sr_dn_inference"])
 
-    window.set_mode("restoration")
+    window.set_mode("sr_dn_inference")
     assert all(not a.isVisible() for a in window.mode_segment_actions["matching"])
-    assert all(a.isVisible() for a in window.mode_segment_actions["restoration"])
+    assert all(a.isVisible() for a in window.mode_segment_actions["sr_dn_inference"])
 
-    window.set_mode("viewer")
-    assert window.mode_segment_actions["viewer"] == []  # nothing extra for Viewer mode
+    window.set_mode("pair")
+    assert window.mode_segment_actions["pair"] == []  # nothing extra for Pair mode
+    assert window.mode_segment_actions["ir"] == []  # nothing extra for IR mode either
     assert all(not a.isVisible() for a in window.mode_segment_actions["matching"])
-    assert all(not a.isVisible() for a in window.mode_segment_actions["restoration"])
+    assert all(not a.isVisible() for a in window.mode_segment_actions["sr_dn_inference"])
+
+    window.set_mode("measure")
+    assert all(a.isVisible() for a in window.mode_segment_actions["measure"])
+
+    window.set_mode("analysis")
+    assert all(a.isVisible() for a in window.mode_segment_actions["analysis"])
+    assert all(not a.isVisible() for a in window.mode_segment_actions["measure"])
 
 
 def test_always_visible_actions_stay_visible_across_modes(qtbot, tmp_path):
@@ -72,10 +84,32 @@ def test_always_visible_actions_stay_visible_across_modes(qtbot, tmp_path):
         window.action_curtain, window.action_diffmap, window.action_line,
         window.action_fit, *window.split_actions.values(),
     ]
-    for name in ("matching", "viewer", "restoration"):
+    for name in ALL_MODES:
         window.set_mode(name)
         for action in always_visible:
             assert action.isVisible() is True
+
+
+def test_pair_ir_measure_modes_apply_their_default_split(qtbot, tmp_path):
+    window = MainWindow(settings=make_settings(tmp_path))
+    qtbot.addWidget(window)
+
+    window.set_mode("pair")
+    assert window.split_count == 2
+    window.set_mode("ir")
+    assert window.split_count == 3
+    window.set_split(1)
+    window.set_mode("measure")
+    assert window.split_count == 3
+
+    # Matching/SR-DN Inference/Analysis don't force a split; last split stays.
+    window.set_split(1)
+    window.set_mode("matching")
+    assert window.split_count == 1
+    window.set_mode("sr_dn_inference")
+    assert window.split_count == 1
+    window.set_mode("analysis")
+    assert window.split_count == 1
 
 
 def test_set_mode_ignores_unknown_name(qtbot, tmp_path):
